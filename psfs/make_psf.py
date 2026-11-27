@@ -1040,7 +1040,14 @@ class PSF:
         Cutout2D(
             caper.to_mask(), (radius, radius), self.nx, mode="partial"
         ).data  # check ding galfit for better way
-        phot = [aperture_photometry(st, caper)["aperture_sum"][0] for st in self.data]
+        # pass the mask explicitly: photutils >= 3 raises MaskError on masked-array input
+        # with masked pixels in the aperture; older versions used the array's mask like this
+        phot = [
+            aperture_photometry(
+                np.nan_to_num(np.ma.getdata(st)), caper, mask=np.ma.getmaskarray(st)
+            )["aperture_sum"][0]
+            for st in self.data
+        ]
         return phot
 
     def measure(self, norm_radius=8):
