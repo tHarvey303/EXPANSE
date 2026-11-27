@@ -1027,8 +1027,6 @@ class PSF:
 
         # Make data one list
 
-        print(datas)
-
         data = np.array([item for sublist in datas for item in sublist])
         print(len(data))
 
