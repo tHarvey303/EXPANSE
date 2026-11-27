@@ -952,6 +952,7 @@ def find_stars(
         plt.tight_layout()
         plt.savefig(outdir + "/" + os.path.basename(filename).replace(suffix, "_star_stamps.pdf"))
 
+    suffix = ".fits" + filename.split(".fits")[-1]  # also set above, but only if showme
     peaks[ok].write(
         outdir + "/" + os.path.basename(filename).replace(suffix, "_star_cat.fits"),
         overwrite=True,
