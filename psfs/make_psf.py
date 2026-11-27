@@ -459,7 +459,7 @@ def make_psf(
         if method == "pypher":
             plt.title("pypher r={}".format(pypher_r))
         else:
-            plt.title("alpha={}, beta={}".format(ALPHA, BETA))
+            plt.title("alpha={}, beta={}".format(alpha, beta))
         plt.axvline(x=0.16, ls=":")
         plt.axhline(y=1, ls=":")
         plt.xlabel("radius arcsec")
