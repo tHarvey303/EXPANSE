@@ -57,6 +57,13 @@ def make_psf(
     manual_id_remove=None,
     snr_lim=1000,  # 1000 normally
     sigma=2.8,
+    find_stars_kwargs=None,
+    center_kwargs=None,
+    norm_radius=8,
+    dshift_lim=3.5,
+    use_centered_stack=False,
+    stack_oversample=None,
+    showme=True,
 ):  # if pfilt in ['f090w'] else 4.0):
     """
     Generate PSF (Point Spread Function) for a given set of images.
@@ -80,6 +87,16 @@ def make_psf(
     manual_id_remove (list, optional): Defaults to None. A list of star IDs to be removed manually.
     snr_lim (int, optional): Defaults to 1000. The signal-to-noise ratio limit for star selection.
     sigma (float, optional): Defaults to 2.8. The sigma value for sigma clipping.
+    find_stars_kwargs (dict, optional): extra keyword arguments for find_stars (e.g. radii, size,
+        npeaks, threshold_min, isolation_radius for images that are not 0.03"/pixel JWST mosaics).
+    center_kwargs (dict, optional): keyword arguments for PSF.center (e.g. window).
+    norm_radius (float, optional): aperture radius in pixels used to normalise each star. Default 8.
+    dshift_lim (float, optional): limit on the centroid-shift contamination measure. Default 3.5.
+    use_centered_stack (bool, optional): if True, stack the sub-pixel recentred stamps instead of
+        the stamps as cut out around the peak pixel (the default, historical behaviour).
+    stack_oversample (int, optional): if set, also write an oversampled stack
+        (PSF.stack_oversampled) to <filter>_psf_os<N>.fits. For undersampled data.
+    showme (bool, optional): make the per-star diagnostic figures. Default True.
     Returns:
     None
     """
@@ -171,7 +188,6 @@ def make_psf(
             # print(starname)
             # Run in loop
 
-            showme = True
             oks = []
             peaks_all, stars_all = [], []
             ra_all, dec_all, ids_all = [], [], []
@@ -186,6 +202,7 @@ def make_psf(
                     zp=phot_zp[pfilt],
                     psf_mask=psf_mask,
                     mag_lim=maglim[1],
+                    **{"showme": showme, **(find_stars_kwargs or {})},
                 )
 
                 peaks_all.append(peaks)
@@ -222,34 +239,48 @@ def make_psf(
                 pixelscale=img_pixel_scale,
             )  # 101)
             # Center PSF model and measure
-            psf.center()
-            psf.measure()
+            psf.center(**(center_kwargs or {}))
+            psf.measure(norm_radius=norm_radius)
             psf.select(
                 snr_lim=snr_lim,
-                dshift_lim=3.5,
+                dshift_lim=dshift_lim,
                 mask_lim=0.99,
                 showme=showme,
                 nsig=30,
             )
             print(f"First selection {np.sum(psf.ok)} stars left")
-            psf.stack(sigma=sigma)  # Moved from between selects
+            psf.stack(sigma=sigma, use_centered=use_centered_stack)  # Moved from between selects
 
             psf.select(
                 snr_lim=snr_lim,
-                dshift_lim=3.5,
+                dshift_lim=dshift_lim,
                 mask_lim=0.6,
-                showme=True,
+                showme=showme,
                 nsig=30,
             )
             if manual_id_remove is not None:
                 for i in manual_id_remove:
                     psf.ok[i - 1] = False
                     print("Removing star", i)
-            psf.stack(sigma=2.8, update_ok=False)  # Moved from between selects
+            psf.stack(
+                sigma=2.8, update_ok=False, use_centered=use_centered_stack
+            )  # Moved from between selects
             if np.sum(psf.ok) == 0:
                 raise ValueError("No stars left after selection!")
 
-            psf.save(outname.replace(".fits", ""))
+            psf.save(outname.replace(".fits", ""), plot=showme)
+            if stack_oversample:
+                os_psf = psf.stack_oversampled(oversample=int(stack_oversample), sigma=sigma)
+                os_hdr = fits.Header()
+                os_hdr["OVERSAMP"] = int(stack_oversample)
+                os_hdr["PIXSCALE"] = (img_pixel_scale / int(stack_oversample), "arcsec/pixel")
+                os_hdr["NSTARS"] = int(np.sum(psf.ok))
+                fits.writeto(
+                    outname.replace(".fits", f"_psf_os{int(stack_oversample)}.fits"),
+                    np.array(os_psf.filled(0.0), dtype=np.float32),
+                    header=os_hdr,
+                    overwrite=True,
+                )
             print("Final number of stars used:", np.sum(psf.ok))
 
             print(psf.psf_average.shape)
@@ -265,22 +296,25 @@ def make_psf(
                 overwrite=True,
             )
 
-            imshow(
-                psf.data[psf.ok],
-                nsig=30,
-                title=psf.cat["id"][psf.ok],
-                log=True,
-            )
-            plt.savefig(
-                outname.replace(".fits", "_stamps_used.pdf").replace(outdir, plotdir),
-                dpi=300,
-            )
+            if showme:
+                imshow(
+                    psf.data[psf.ok],
+                    nsig=30,
+                    title=psf.cat["id"][psf.ok],
+                    log=True,
+                )
+                plt.savefig(
+                    outname.replace(".fits", "_stamps_used.pdf").replace(outdir, plotdir),
+                    dpi=300,
+                )
             show_cogs(
                 [psf.psf_average],
                 title=pfilt,
                 label=["oPSF"],
+                pixscale=img_pixel_scale,
                 outname=plotdir + pfilt,
             )
+            plt.close("all")
             plots = glob.glob(outdir + "*.pdf")
             plots += glob.glob(outdir + "*_cat.fits")
             for plot in plots:
@@ -634,7 +668,27 @@ def find_stars(
     outdir="./",
     plotdir="./",
     psf_mask=None,
+    ratio_min=1.2,
+    threshold_nsig=10,
+    isolation_radius=None,
+    isolation_flux_ratio=0.05,
 ):
+    """Find point sources from the ratio of two aperture fluxes against magnitude.
+
+    All radii are in pixels and the defaults assume 0.03"/pixel JWST/HST mosaics. The
+    concentration index is flux(radii[4]) / flux(radii[2]) and the magnitude comes from
+    flux(radii[4]); for other pixel scales pass ``radii`` and ``size`` (cutout side, pixels).
+    Pixels that are NaN inside the largest aperture reject the source (this is how saturated
+    cores and flagged pixels are excluded).
+
+    Added for Roman (defaults keep the previous behaviour):
+    ratio_min : lower bound on the concentration index used when locating its mode (was a
+        hard-coded 1.2, too high when radii[2] already holds most of the flux).
+    threshold_nsig : detection threshold in units of the image noise (was hard-coded 10).
+    isolation_radius : if set (pixels), reject candidates that have another detected peak
+        within this radius whose peak value is more than ``isolation_flux_ratio`` times
+        their own.
+    """
     if type(filenames) != list:
         filenames = [filenames]
 
@@ -696,7 +750,7 @@ def find_stars(
         imgb = block_reduce(img, block_size, func=np.sum)
         sig = mad_std(imgb[imgb > 0], ignore_nan=True) / block_size
 
-        peaks = find_peaks(img, threshold=10 * sig, npeaks=npeaks)
+        peaks = find_peaks(img, threshold=threshold_nsig * sig, npeaks=npeaks)
         # print(peaks)
         peaks.rename_column("x_peak", "x")
         peaks.rename_column("y_peak", "y")
@@ -758,7 +812,7 @@ def find_stars(
 
     # ratio apertures @@@ hardcoded
     h = np.histogram(
-        r[(r > 1.2) & ok_mag],
+        r[(r > ratio_min) & ok_mag],
         bins=np.arange(0, range[1], threshold_mode[1] / 2.0),
         range=range,
     )
@@ -766,6 +820,21 @@ def find_stars(
     rmode = h[1][ih]
     ok_mode = ((r / rmode - 1) > threshold_mode[0]) & ((r / rmode - 1) < threshold_mode[1])
     ok = ok_phot & ok_mode & ok_min & ok_shift & ok_mag
+
+    if isolation_radius is not None:
+        # reject candidates with a comparably bright neighbouring peak (any detected peak)
+        from scipy.spatial import cKDTree
+
+        xy = np.array([peaks["x"], peaks["y"]], dtype=float).T
+        pk = np.array(peaks["peak_value"], dtype=float)
+        ok_iso = np.ones(len(peaks), dtype=bool)
+        for i, neigh in enumerate(cKDTree(xy).query_ball_point(xy, isolation_radius)):
+            neigh = [j for j in neigh if j != i]
+            if len(neigh) > 0 and np.nanmax(pk[neigh]) > isolation_flux_ratio * pk[i]:
+                ok_iso[i] = False
+        print(f"isolation: {np.sum(ok & ~ok_iso)} of {np.sum(ok)} candidates have a neighbour")
+        peaks["ok_iso"] = ok_iso
+        ok = ok & ok_iso
 
     # sigma clip around linear relation
     try:
@@ -1056,11 +1125,20 @@ class PSF:
             fig.savefig("test.pdf", dpi=300)
             # self.cat.pprint_all()
 
-    def stack(self, sigma=3, maxiters=2, update_ok=True):
+    def stack(self, sigma=3, maxiters=2, update_ok=True, use_centered=False):
+        """Sigma-clipped mean of the normalised star stamps.
+
+        use_centered=False (default, historical behaviour) stacks ``data_orig``, i.e. the
+        stamps as cut out around the peak pixel, *before* the sub-pixel shift of ``center``.
+        use_centered=True stacks the recentred stamps (``data_centered``, set by ``center``).
+        """
         iok = np.where(self.ok)[0]
 
         norm = self.cat["phot"][iok]
-        data = self.data_orig[iok].copy()
+        if use_centered:
+            data = self.data_centered[iok].copy()
+        else:
+            data = self.data_orig[iok].copy()
         for i in np.arange(len(data)):
             data[i] = data[i] / norm[i]
 
@@ -1133,8 +1211,59 @@ class PSF:
                 Table(np.array(pos), names=["x0", "y0", "x1", "y1", "dshift"]),
             ]
         )
+        # copy of the recentred stamps for stack(use_centered=True); stack() itself overwrites
+        # the masks of self.data
+        self.data_centered = self.data.copy()
 
-    def save(self, outname=""):
+    def stack_oversampled(self, oversample=4, sigma=3, maxiters=2, min_samples=3):
+        """Stack the selected stars on a grid ``oversample`` times finer than the image.
+
+        For undersampled images (e.g. Roman WFI at native scale) where shifting a stamp by
+        interpolation is not meaningful. No pixel is interpolated: every native pixel of
+        every star is a sample of the effective (pixel-integrated) PSF at its offset from the
+        star centre, and samples are averaged (sigma-clipped) in bins of 1/oversample pixel.
+        Centres are those measured by ``center`` (cutout centre minus the x0, y0 shift),
+        normalisation is the ``phot`` aperture flux from ``measure``.
+
+        Returns a masked array of side ``nx * oversample`` whose central sample is the PSF
+        centre if that is odd; bins with fewer than ``min_samples`` samples are masked. The
+        values keep the native-pixel flux normalisation (flux per native pixel), so the
+        array sums to about oversample**2, like photutils' ePSF.
+        """
+        iok = np.where(self.ok)[0]
+        n = self.nx * oversample
+        cfine = n // 2
+        yy, xx = np.mgrid[: self.nx, : self.nx]
+        idx_all, val_all = [], []
+        for i in iok:
+            st = self.data_orig[i]
+            good = ~np.ma.getmaskarray(st)
+            # centre() shifts the stamp by (x0, y0) to put the centroid at c0
+            xc = self.c0 - self.cat["x0"][i]
+            yc = self.c0 - self.cat["y0"][i]
+            ix = np.rint((xx - xc) * oversample).astype(int) + cfine
+            iy = np.rint((yy - yc) * oversample).astype(int) + cfine
+            good &= (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n)
+            idx_all.append((iy * n + ix)[good])
+            val_all.append(np.asarray(st.filled(0.0))[good] / self.cat["phot"][i])
+        idx_all = np.concatenate(idx_all)
+        val_all = np.concatenate(val_all)
+        keep = np.ones(len(val_all), dtype=bool)
+        for _ in range(maxiters + 1):
+            cnt = np.bincount(idx_all[keep], minlength=n * n).astype(float)
+            s1 = np.bincount(idx_all[keep], weights=val_all[keep], minlength=n * n)
+            s2 = np.bincount(idx_all[keep], weights=val_all[keep] ** 2, minlength=n * n)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                mean = s1 / cnt
+                std = np.sqrt(np.maximum(s2 / cnt - mean**2, 0))
+            keep &= np.abs(val_all - mean[idx_all]) <= sigma * std[idx_all] + 1e-30
+        self.psf_oversampled_count = cnt.reshape(n, n)
+        self.psf_oversampled = np.ma.array(
+            mean.reshape(n, n), mask=(cnt.reshape(n, n) < min_samples)
+        )
+        return self.psf_oversampled
+
+    def save(self, outname="", plot=True):
         # with open('_'.join([outname, 'psf_stamps.fits']), 'wb') as handle:
         #     self.data[self.ok]
 
@@ -1148,9 +1277,10 @@ class PSF:
 
         self.cat[self.ok].write("_".join([outname, "psf_cat.fits"]), overwrite=True)
 
-        title = f"{self.cat['id']}, {self.cat['ok']}"
-        fig, ax = imshow(self.data, nsig=30, title=title)
-        fig.savefig("_".join([outname, "psf_stamps.pdf"]), dpi=300)
+        if plot:
+            title = f"{self.cat['id']}, {self.cat['ok']}"
+            fig, ax = imshow(self.data, nsig=30, title=title)
+            fig.savefig("_".join([outname, "psf_stamps.pdf"]), dpi=300)
 
 
 def measure_curve_of_growth(
@@ -1665,11 +1795,19 @@ def psf_comparison(
     cmap="cmr.torch",
     match_band="F444W",
     pixelscale=0.03,
+    outname="/nvme/scratch/work/tharvey/PSFs/psf_comparison.pdf",
+    xlim=(0.05, 1.0),
+    ylim=(0.3, 1.0),
 ):
+    """Encircled-energy curves of several PSF sets (one directory each) per band.
+
+    outname, xlim, ylim were added on the roman-support branch; the defaults are the values
+    that used to be hard-coded.
+    """
     try:
         plt.style.use("/nvme/scratch/work/tharvey/scripts/paper.mplstyle")
         print("Using custom style")
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         pass
     nrows = int(np.ceil(len(bands) / max_cols))
     colors = plt.get_cmap(cmap)
@@ -1762,9 +1900,10 @@ def psf_comparison(
         # axs[i].axhline(1, c='k', alpha=0.3)
         axs[i].axvline(0.16, c="k", alpha=0.3, linestyle=":", lw=1)
         # axs[i].axhline(0.99, c='k', alpha=0.3, linestyle=':', lw=2)
-        axs[i].set_ylim(0.3, 1.0)
-        axs[i].set_xlim(0.05, 1.0)
-        axs[i].set_xticks([0.1, 0.3, 0.5, 0.7, 0.9])
+        axs[i].set_ylim(*ylim)
+        axs[i].set_xlim(*xlim)
+        if tuple(xlim) == (0.05, 1.0):
+            axs[i].set_xticks([0.1, 0.3, 0.5, 0.7, 0.9])
 
         fig.supxlabel("Radius (arcsec)", fontsize=14)
         fig.supylabel("Encircled Energy", fontsize=14)
@@ -1791,7 +1930,7 @@ def psf_comparison(
             )
     fig.get_layout_engine().set(wspace=-5, hspace=-3)
     print("Saved")
-    fig.savefig("/nvme/scratch/work/tharvey/PSFs/psf_comparison.pdf", dpi=300)
+    fig.savefig(outname, dpi=300)
     return fig
 
 
@@ -2194,6 +2333,112 @@ def get_webbpsf(
     newhdu.writeto(outname + ".fits", overwrite=True)
 
     return rotated
+
+
+def get_stpsf_roman(
+    filt,
+    detector="WFI11",
+    position=(2044, 2044),
+    fov_pixels=45,
+    oversample=4,
+    source=None,
+    nlambda=None,
+    ipc_kernel=None,
+    output=None,
+    **calc_psf_kwargs,
+):
+    """Roman WFI model PSF from stpsf: the counterpart of get_webbpsf.
+
+    get_webbpsf is tied to NIRCam (webbpsf.NIRCam, the NIRCam encircled-energy tables, field
+    position angles and a rotation into a north-up mosaic frame), so this is a separate
+    function rather than an option of it. Nothing is rotated or renormalised here: Roman
+    Level-2 images are in the detector frame, and the normalisation is stpsf's (unit flux
+    at the exit pupil, so the stamp sums to slightly less than 1).
+
+    Parameters
+    ----------
+    filt : e.g. "F106".  detector : "WFI01".."WFI18".
+    position : (x, y) detector pixel of the field point.
+    fov_pixels : side of the stamp in native pixels.  oversample : oversampling factor.
+    source : None (stpsf default), or anything stpsf accepts (synphot SourceSpectrum,
+        dict of wavelengths/weights).
+    ipc_kernel : optional odd-sized inter-pixel-capacitance kernel in native pixels; if
+        given it is applied to the pixel-integrated products.
+    output : if given, directory in which stpsf_<filt>_<detector>.fits is written.
+
+    Returns
+    -------
+    dict with
+      "optical"  : oversampled optical PSF including distortion (stpsf OVERDIST), sum ~ 1;
+      "epsf"     : the same convolved with the native pixel (box of ``oversample`` samples)
+                   and multiplied by oversample**2, i.e. the effective PSF sampled on the
+                   oversampled grid: each value is the flux fraction a native pixel centred
+                   there would collect (photutils ePSF convention, sums to ~oversample**2);
+      "detector" : the PSF binned to native pixels for a source at the centre of a pixel;
+      "pixel_scale" (native, arcsec), "oversample", and "hdul" (the stpsf HDUList).
+    """
+    import stpsf
+    import scipy.ndimage
+
+    wfi = stpsf.roman.WFI()
+    wfi.filter = filt
+    wfi.detector = detector
+    wfi.detector_position = tuple(position)
+    hdul = wfi.calc_psf(
+        fov_pixels=fov_pixels, oversample=oversample, source=source, nlambda=nlambda,
+        **calc_psf_kwargs,
+    )
+    ext = "OVERDIST" if "OVERDIST" in hdul else 0
+    optical = np.array(hdul[ext].data, dtype=float)
+    pixscl = float(hdul[ext].header["PIXELSCL"]) * oversample
+    # integrate over one native pixel centred on each oversampled sample. For even
+    # oversample a centred box needs half weight on its two end samples (trapezoid).
+    if oversample % 2 == 0:
+        k1 = np.ones(oversample + 1)
+        k1[0] = k1[-1] = 0.5
+    else:
+        k1 = np.ones(oversample)
+    epsf = scipy.ndimage.convolve1d(optical, k1, axis=0, mode="constant")
+    epsf = scipy.ndimage.convolve1d(epsf, k1, axis=1, mode="constant")
+    if ipc_kernel is not None:
+        k = np.asarray(ipc_kernel, dtype=float)
+        k = k / k.sum()
+        h = k.shape[0] // 2
+        out = np.zeros_like(epsf)
+        for i in range(-h, h + 1):
+            for j in range(-h, h + 1):
+                out += k[i + h, j + h] * scipy.ndimage.shift(
+                    epsf, (i * oversample, j * oversample), order=0, mode="constant"
+                )
+        epsf = out
+    detector_psf = block_reduce(optical, oversample, func=np.sum)
+    if ipc_kernel is not None:
+        detector_psf = scipy.ndimage.convolve(detector_psf, k, mode="constant")
+    result = {
+        "optical": optical,
+        "epsf": epsf,
+        "detector": detector_psf,
+        "pixel_scale": pixscl,
+        "oversample": oversample,
+        "hdul": hdul,
+    }
+    if output:
+        os.makedirs(output, exist_ok=True)
+        hdr = fits.Header()
+        hdr["FILTER"], hdr["DETECTOR"] = filt, detector
+        hdr["XPOS"], hdr["YPOS"] = float(position[0]), float(position[1])
+        hdr["OVERSAMP"] = oversample
+        hdr["PIXSCALE"] = (pixscl, "native arcsec/pixel")
+        hdr["IPC"] = ipc_kernel is not None
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(header=hdr),
+                fits.ImageHDU(optical.astype(np.float32), name="OPTICAL"),
+                fits.ImageHDU(epsf.astype(np.float32), name="EPSF"),
+                fits.ImageHDU(detector_psf.astype(np.float32), name="DETECTOR"),
+            ]
+        ).writeto(os.path.join(output, f"stpsf_{filt}_{detector}.fits"), overwrite=True)
+    return result
 
 
 def make_err_from_wht(path):
