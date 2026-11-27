@@ -985,8 +985,10 @@ class PSF:
 
             if type(image) is np.ndarray:
                 img = image
-                xx = x[i]
-                yy = y[i]
+                # x, y are already this image's pixel coordinates (they were indexed by the
+                # image number again, which picked a single star)
+                xx = x
+                yy = y
 
                 self.filename = None
             else:
